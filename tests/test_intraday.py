@@ -42,6 +42,7 @@ def test_normalize_interval():
     assert it.normalize_interval("1Min") == "1m"
     assert it.normalize_interval("1Hour") == "1h"
     assert it.normalize_interval("1d") == "1d"
+    assert it.normalize_interval("10min") == "10m"
     with pytest.raises(ValueError):
         it.normalize_interval("3m")
 
@@ -228,8 +229,51 @@ def test_save_bars_merges_and_roundtrips(tmp_path):
         assert str(back.index.tz) == NY
     p = tmp_path / "close.csv"
     it.save_bars(mk(idx1, 1.0), p, close_only=True)
-    assert p.read_text().splitlines()[0] == "datetime,close"
-    assert p.read_text().splitlines()[1] == "2026-12-09 09:30:00-05:00,1.0"
+    lines = p.read_text().splitlines()
+    assert lines[0] == "datetime,datetime_kst,close"
+    assert lines[1] == "2026-12-09 09:30:00,2026-12-09 23:30:00,1.0"        # 뉴욕 09:30 = 한국 23:30
+    summer = pd.DataFrame({"close": [1.0]}, index=pd.DatetimeIndex([pd.Timestamp("2026-07-01 09:30", tz=NY)]))
+    it.save_bars(summer, tmp_path / "summer.csv", close_only=True)
+    assert (tmp_path / "summer.csv").read_text().splitlines()[1] == "2026-07-01 09:30:00,2026-07-01 22:30:00,1.0"
+    assert it.load_bars(tmp_path / "summer.csv").index[0] == pd.Timestamp("2026-07-01 09:30", tz=NY)
+
+
+def test_load_bars_reads_old_offset_format(tmp_path):
+    p = tmp_path / "old.csv"
+    p.write_text("datetime,open,high,low,close,volume\n"
+                 "2026-07-01 09:30:00-04:00,1,1,1,1.5,10\n2026-12-01 09:30:00-05:00,1,1,1,2.5,10\n")
+    df = it.load_bars(p)
+    assert list(df.index) == [pd.Timestamp("2026-07-01 09:30", tz=NY), pd.Timestamp("2026-12-01 09:30", tz=NY)]
+    out = it.save_bars(df.iloc[:1].assign(close=9.0), p)                 # 새 형식으로 다시 저장해도 합쳐짐
+    assert list(out["close"]) == [9.0, 2.5]
+    assert p.read_text().splitlines()[2].startswith("2026-12-01 09:30:00,2026-12-01 23:30:00,")
+
+
+def test_daily_csv_is_date_only_with_adj_close(tmp_path):
+    body = _yahoo_body(["2026-12-09 09:30", "2026-12-10 09:30"], [10.0, 11.0])
+    body["chart"]["result"][0]["indicators"]["adjclose"] = [{"adjclose": [9.5, 11.0]}]
+    df = it.fetch_yahoo("SOXX", "1d", session=FakeSession(lambda *a: FakeResp(200, body)), now=NOW)
+    assert list(df.columns) == it.COLUMNS + ["adj_close"] and list(df["adj_close"]) == [9.5, 11.0]
+    p = tmp_path / "d.csv"
+    it.save_bars(df, p)
+    lines = p.read_text().splitlines()
+    assert lines[0] == "datetime,open,high,low,close,volume,adj_close" and lines[1].startswith("2026-12-09,10.0,")
+    assert it.load_bars(p).index[1] == pd.Timestamp("2026-12-10", tz=NY)
+
+
+def test_fetch_yahoo_10m_built_from_5m():
+    seen = {}
+
+    def handler(method, url, kw):
+        seen.update(kw["params"])
+        times = ["2026-12-10 09:30", "2026-12-10 09:35", "2026-12-10 09:40", "2026-12-10 15:55"]
+        return FakeResp(200, _yahoo_body(times, [1.0, 2.0, 3.0, 4.0], vol=10))
+
+    df = it.fetch_yahoo("SOXL", "10m", session=FakeSession(handler), now=NOW)
+    assert seen["interval"] == "5m"
+    assert [t.strftime("%H:%M") for t in df.index] == ["09:30", "09:40", "15:50"]
+    assert list(df["close"]) == [2.0, 3.0, 4.0] and list(df["volume"]) == [20, 10, 10]
+    assert df.loc["2026-12-10 09:30", "open"] == 1.0 and df.loc["2026-12-10 09:30", "high"] == 2.5
 
 
 def test_missing_bars_report():

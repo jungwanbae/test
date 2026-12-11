@@ -465,7 +465,7 @@ def build_parser() -> argparse.ArgumentParser:
     it = sub.add_parser("intraday", help="미국 ETF 분·시간봉 수집(yahoo | alpaca | tradingview CSV)")
     it.add_argument("--source", choices=["yahoo", "alpaca", "tradingview"], default="yahoo")
     it.add_argument("--symbols", nargs="+", default=["SOXX", "SOXL"])
-    it.add_argument("--interval", default="1h", help="1m 2m 5m 15m 30m 1h 1d (yahoo 1m=최근 30일, 1h=최근 730일)")
+    it.add_argument("--interval", default="1h", help="1m 2m 5m 10m 15m 30m 1h 1d (yahoo 1m=최근 30일, 2~30m=60일, 1h=730일, 1d=상장일부터)")
     it.add_argument("--start", help="뉴욕 시각 'YYYY-MM-DD[ HH:MM]' (기본: 소스가 주는 가장 이른 시점)")
     it.add_argument("--end", help="뉴욕 시각, 날짜만 주면 그날 포함 (기본: 현재)")
     it.add_argument("--rth", action=argparse.BooleanOptionalAction, default=True,

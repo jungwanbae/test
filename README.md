@@ -224,7 +224,9 @@ autotrader triad                                     # 국내 30% : 미국 70%(Q
 
 ### 미국 ETF 분·시간봉 수집 (SOXX · SOXL)
 ```bash
+autotrader intraday --interval 1d      # 일봉 상장일부터(SOXX 2001~, SOXL 2010~), 배당 반영 수정종가 포함
 autotrader intraday --interval 1h      # 1시간봉 최근 2년(Yahoo, 키 불필요) → data/intraday/SOXX_1h_yahoo.csv 등
+autotrader intraday --interval 10m     # 10분봉 최근 60일
 autotrader intraday --interval 1m      # 1분봉 최근 30일(Yahoo) — 주기적으로 실행하면 기존 파일에 누적
 autotrader intraday --source alpaca --interval 1m --start 2016-01-01 --format parquet   # 2016년경~ 1분봉(무료 키)
 ```

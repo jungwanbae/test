@@ -1,15 +1,18 @@
 """미국 ETF 분·시간 단위 시세 수집(SOXX·SOXL 등) — Yahoo Finance · Alpaca · TradingView 내보내기 CSV.
 
 소스별 특징
-  * yahoo       : 키 불필요. 1분봉은 최근 30일(요청당 최대 8일), 2~90분봉은 최근 60일, 1시간봉은 최근 730일만 제공.
-                  가격은 분할 반영·배당 미반영. 1시간봉은 09:30 기준 칸(09:30, 10:30, … 15:30=마지막 30분).
+  * yahoo       : 키 불필요. 1분봉은 최근 30일(요청당 최대 8일), 2~90분봉은 최근 60일, 1시간봉은 최근 730일,
+                  일봉은 상장일부터 전체(SOXX 2001-07, SOXL 2010-03). 10분봉은 5분봉 두 개를 묶어 만든다.
+                  가격은 분할 반영·배당 미반영(일봉은 배당까지 반영한 adj_close 열 추가).
+                  1시간봉은 09:30 기준 칸(09:30, 10:30, … 15:30=마지막 30분).
   * alpaca      : 무료 계정 API 키 필요. 2016년 이후 분봉 전체(SIP 통합시세, 최근 15분 제외).
                   adjustment=split 로 받아 야후와 같은 기준(분할 반영·배당 미반영)으로 맞춘다.
                   Alpaca 기본 1시간봉은 정시 기준(09:00 봉 = 09:00~10:00, 프리마켓 30분 포함)이라,
                   정규장(rth)에서는 30분봉을 받아 09:30 기준 1시간봉으로 다시 묶는다(야후와 같은 칸).
   * tradingview : 공식 시세 API 가 없어, 차트의 'Export chart data' CSV 를 읽어 같은 형식으로 변환한다.
 
-저장 형식: datetime(뉴욕 현지시각·봉 시작 시각·UTC 오프셋 포함), open, high, low, close, volume.
+CSV 형식: datetime(뉴욕 현지시각·봉 시작 시각), datetime_kst(같은 시각의 한국 시각), open, high, low, close, volume.
+          엑셀이 날짜로 인식하도록 UTC 오프셋(-05:00 등)은 적지 않는다. 일봉은 datetime 에 날짜만 적는다.
 같은 파일이 있으면 합쳐서(같은 시각은 새 값) 저장하므로, 야후 1분봉처럼 기간이 짧은 소스도
 주기적으로 실행하면 이력이 계속 쌓인다.
 """
@@ -30,18 +33,21 @@ log = logging.getLogger(__name__)
 
 NY = "America/New_York"
 COLUMNS = ["open", "high", "low", "close", "volume"]
-INTERVALS = ("1m", "2m", "5m", "15m", "30m", "1h", "1d")
-MINUTES = {"1m": 1, "2m": 2, "5m": 5, "15m": 15, "30m": 30, "1h": 60, "1d": 1440}
+INTERVALS = ("1m", "2m", "5m", "10m", "15m", "30m", "1h", "1d")
+MINUTES = {"1m": 1, "2m": 2, "5m": 5, "10m": 10, "15m": 15, "30m": 30, "1h": 60, "1d": 1440}
+KST = "Asia/Seoul"
 RTH_OPEN, RTH_CLOSE, EARLY_CLOSE = 9 * 60 + 30, 16 * 60, 13 * 60
 
 YAHOO_URL = "https://query1.finance.yahoo.com/v8/finance/chart/{symbol}"
-YAHOO_MAX_DAYS = {"1m": 30, "2m": 60, "5m": 60, "15m": 60, "30m": 60, "1h": 730}
+YAHOO_MAX_DAYS = {"1m": 30, "2m": 60, "5m": 60, "10m": 60, "15m": 60, "30m": 60, "1h": 730}
+YAHOO_NATIVE = {"1h": "60m", "10m": "5m"}         # 야후에 없는 10분봉은 5분봉을 받아 묶는다
 YAHOO_CHUNK_DAYS = {"1m": 7}                      # 1분봉은 요청당 최대 8일
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
       "Chrome/131.0 Safari/537.36")
 
 ALPACA_URL = "https://data.alpaca.markets/v2/stocks/{symbol}/bars"
-ALPACA_TF = {"1m": "1Min", "5m": "5Min", "15m": "15Min", "30m": "30Min", "1h": "1Hour", "1d": "1Day"}
+ALPACA_TF = {"1m": "1Min", "5m": "5Min", "10m": "10Min", "15m": "15Min", "30m": "30Min", "1h": "1Hour",
+             "1d": "1Day"}
 ALPACA_EARLIEST = "2016-01-01"
 SIP_DELAY = pd.Timedelta(minutes=16)              # 무료 플랜은 최근 15분 SIP 데이터를 조회할 수 없음
 
@@ -79,7 +85,7 @@ def _finish(df: pd.DataFrame, interval: str, now: pd.Timestamp | None = None) ->
     """정렬·중복 제거·소수 정리, 진행 중인(미완성) 봉 제거."""
     if df.empty:
         return empty_bars()
-    df = df[COLUMNS].copy()
+    df = df[COLUMNS + (["adj_close"] if interval == "1d" and "adj_close" in df.columns else [])].copy()
     df.index.name = "datetime"
     df = df[~df.index.duplicated(keep="last")].sort_index()
     df = df.dropna(subset=["close"])
@@ -95,7 +101,8 @@ def _finish(df: pd.DataFrame, interval: str, now: pd.Timestamp | None = None) ->
         close = start.normalize() + pd.Timedelta(minutes=RTH_CLOSE)
         ends = ends.where(~((start < close) & (ends > close)), close)
     df = df[ends <= now]
-    df[["open", "high", "low", "close"]] = df[["open", "high", "low", "close"]].astype(float).round(4)
+    px = [c for c in ("open", "high", "low", "close", "adj_close") if c in df.columns]
+    df[px] = df[px].astype(float).round(4)
     df["volume"] = df["volume"].fillna(0).astype("int64")
     return df
 
@@ -174,6 +181,9 @@ def parse_yahoo_chart(payload: dict) -> pd.DataFrame:
     n = len(idx)
     df = pd.DataFrame({c: pd.to_numeric(pd.Series(q.get(c) or [None] * n), errors="coerce").values
                        for c in COLUMNS}, index=pd.DatetimeIndex(idx, name="datetime"))
+    adj = (res.get("indicators", {}).get("adjclose") or [{}])[0].get("adjclose")
+    if adj:   # 일봉: 분할·배당 모두 반영한 수정종가
+        df["adj_close"] = pd.to_numeric(pd.Series(adj), errors="coerce").values
     # 응답 끝에 붙는 '현재가' 행(regularMarketTime)이 같은 시각의 실제 봉을 덮지 않도록 첫 값을 쓴다
     return df[~df.index.duplicated(keep="first")]
 
@@ -204,7 +214,7 @@ def fetch_yahoo(symbol: str, interval: str, start: pd.Timestamp | None = None, e
         limiter.acquire()
         r = _get(s, YAHOO_URL.format(symbol=symbol.upper()), headers={"User-Agent": UA}, params={
             "period1": int(t0.timestamp()), "period2": int(t1.timestamp()),
-            "interval": "60m" if interval == "1h" else interval,
+            "interval": YAHOO_NATIVE.get(interval, interval),
             "includePrePost": "false" if rth else "true", "events": "div,splits"})
         try:
             payload = r.json()
@@ -220,6 +230,8 @@ def fetch_yahoo(symbol: str, interval: str, start: pd.Timestamp | None = None, e
     df = pd.concat(frames) if frames else empty_bars()
     if rth and interval != "1d":
         df = filter_rth(df)
+    if interval == "10m":
+        df = resample_rth(df.dropna(subset=["close"]), 10)
     return _finish(df, interval, now)
 
 
@@ -331,20 +343,38 @@ def output_path(out_dir: str | Path, symbol: str, interval: str, source: str, fm
 
 
 def load_bars(path: str | Path) -> pd.DataFrame:
+    """저장 파일 → 뉴욕 시각(tz) 인덱스. 예전 형식(UTC 오프셋 포함 '…-05:00')도 읽는다."""
     p = Path(path)
     if p.suffix == ".parquet":
         df = pd.read_parquet(p)
+        df.index = pd.DatetimeIndex(df.index, name="datetime").tz_convert(NY)
+        return df
+    df = pd.read_csv(p, index_col="datetime").drop(columns=["datetime_kst"], errors="ignore")
+    raw = df.index.astype(str)
+    if len(raw) and raw.str.contains(r"[+-]\d{2}:?\d{2}$|Z$").any():
+        idx = pd.to_datetime(raw, utc=True, format="ISO8601").tz_convert(NY)
     else:
-        df = pd.read_csv(p, index_col="datetime")
-        df.index = pd.to_datetime(df.index, utc=True, format="ISO8601")
-    df.index = pd.DatetimeIndex(df.index, name="datetime").tz_convert(NY)
+        idx = pd.to_datetime(raw, format="ISO8601").tz_localize(NY)
+    df.index = pd.DatetimeIndex(idx, name="datetime")
     return df
+
+
+def to_csv_frame(df: pd.DataFrame) -> pd.DataFrame:
+    """CSV 용 표: 뉴욕 현지시각(오프셋 없이) + 한국 시각 열. 일봉(모두 자정)은 날짜만."""
+    idx = df.index.tz_convert(NY)
+    out = df.copy()
+    if len(idx) and ((idx.hour == 0) & (idx.minute == 0)).all():
+        out.index = pd.Index(idx.strftime("%Y-%m-%d"), name="datetime")
+        return out
+    out.insert(0, "datetime_kst", idx.tz_convert(KST).strftime("%Y-%m-%d %H:%M:%S"))
+    out.index = pd.Index(idx.strftime("%Y-%m-%d %H:%M:%S"), name="datetime")
+    return out
 
 
 def save_bars(df: pd.DataFrame, path: str | Path, *, merge: bool = True, close_only: bool = False) -> pd.DataFrame:
     """기존 파일과 합쳐(같은 시각은 새 값) 저장하고, 저장된 전체를 돌려준다."""
     p = Path(path)
-    cols = ["close"] if close_only else COLUMNS
+    cols = ["close"] if close_only else COLUMNS + (["adj_close"] if "adj_close" in df.columns else [])
     df = df[cols]
     if merge and p.exists():
         old = load_bars(p)
@@ -354,13 +384,15 @@ def save_bars(df: pd.DataFrame, path: str | Path, *, merge: bool = True, close_o
     if p.suffix == ".parquet":
         df.to_parquet(p)
     else:
-        df.to_csv(p, index_label="datetime")
+        to_csv_frame(df).to_csv(p)
     return df
 
 
 def coverage(df: pd.DataFrame) -> str:
     if df.empty:
         return "데이터 없음"
-    days = df.index.normalize().nunique()
-    return f"{len(df):,}개 봉, {days:,}거래일, {df.index[0]} ~ {df.index[-1]}"
+    idx = df.index.tz_convert(NY)
+    days = idx.normalize().nunique()
+    fmt = "%Y-%m-%d" if ((idx.hour == 0) & (idx.minute == 0)).all() else "%Y-%m-%d %H:%M"
+    return f"{len(df):,}개 봉, {days:,}거래일, {idx[0].strftime(fmt)} ~ {idx[-1].strftime(fmt)} (뉴욕 시각)"
 
