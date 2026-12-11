@@ -9,6 +9,9 @@
                   adjustment=split 로 받아 야후와 같은 기준(분할 반영·배당 미반영)으로 맞춘다.
                   Alpaca 기본 1시간봉은 정시 기준(09:00 봉 = 09:00~10:00, 프리마켓 30분 포함)이라,
                   정규장(rth)에서는 30분봉을 받아 09:30 기준 1시간봉으로 다시 묶는다(야후와 같은 칸).
+  * alphavantage: API 키 필요. 한 요청에 한 달치(month=YYYY-MM, 2000-01~). 무료 키는 하루 25회라 여러 날에 나눠 받는다
+                  (받은 달은 건너뛰고 이어서 받음). 원가격(adjusted=false)을 받아 야후의 분할 이력으로 분할만 반영한다.
+                  정규장 1시간봉은 30분봉을 받아 09:30 기준으로 묶는다. 봉 시각은 시작 시각(데모 응답으로 확인).
   * tradingview : 공식 시세 API 가 없어, 차트의 'Export chart data' CSV 를 읽어 같은 형식으로 변환한다.
 
 CSV 형식: datetime(뉴욕 현지시각·봉 시작 시각), datetime_kst(같은 시각의 한국 시각), open, high, low, close, volume.
@@ -52,8 +55,21 @@ ALPACA_EARLIEST = "2016-01-01"
 SIP_DELAY = pd.Timedelta(minutes=16)              # 무료 플랜은 최근 15분 SIP 데이터를 조회할 수 없음
 
 
+AV_URL = "https://www.alphavantage.co/query"
+AV_INTERVAL = {"1m": "1min", "5m": "5min", "15m": "15min", "30m": "30min", "1h": "60min"}
+
+
 class DataSourceError(RuntimeError):
     """시세 소스 인증·한도·네트워크 오류(명령행에서는 한 줄로 출력)."""
+
+
+class PartialData(DataSourceError):
+    """요청 한도 등으로 중간에 멈춤 — 그때까지 받은 데이터(.data)는 저장할 수 있다."""
+
+    def __init__(self, message: str, data: pd.DataFrame, remaining: int):
+        super().__init__(message)
+        self.data = data
+        self.remaining = remaining
 
 
 # ---------------------------------------------------------------------- 공통
@@ -247,13 +263,13 @@ def parse_alpaca_bars(bars: list[dict]) -> pd.DataFrame:
 
 
 def fetch_alpaca(symbol: str, interval: str, start: pd.Timestamp | None = None, end: pd.Timestamp | None = None,
-                 *, key_id: str, secret: str, feed: str = "sip", adjustment: str = "split", rth: bool = True,
+                 *, key_id: str = "", secret: str = "", feed: str = "sip", adjustment: str = "split", rth: bool = True,
                  session=None, now: pd.Timestamp | None = None) -> pd.DataFrame:
     interval = normalize_interval(interval)
     if interval not in ALPACA_TF:
         raise ValueError(f"Alpaca 는 {interval} 간격을 지원하지 않습니다(가능: {', '.join(ALPACA_TF)})")
-    if not key_id or not secret:
-        raise DataSourceError("Alpaca API 키가 없습니다: .env 에 APCA_API_KEY_ID·APCA_API_SECRET_KEY 를 넣으세요")
+    if not key_id or not secret:   # 키를 네트워크 단(프록시 Basic 인증)에서 넣는 환경이면 헤더 없이 보낸다
+        log.info("Alpaca 키 환경변수가 없어 인증 헤더 없이 요청합니다")
     now = now if now is not None else pd.Timestamp.now(tz=NY)
     start = start if start is not None else pd.Timestamp(ALPACA_EARLIEST, tz=NY)
     end = min(end, now) if end is not None else now
@@ -266,7 +282,7 @@ def fetch_alpaca(symbol: str, interval: str, start: pd.Timestamp | None = None, 
     base = "30m" if (interval == "1h" and rth) else interval
     s = _session(session)
     limiter = RateLimiter(3.0)                     # 무료 플랜 분당 200회 한도 아래
-    headers = {"APCA-API-KEY-ID": key_id, "APCA-API-SECRET-KEY": secret}
+    headers = {"APCA-API-KEY-ID": key_id, "APCA-API-SECRET-KEY": secret} if key_id and secret else {}
     params = {"timeframe": ALPACA_TF[base], "start": start.tz_convert("UTC").isoformat().replace("+00:00", "Z"),
               "end": end.tz_convert("UTC").isoformat().replace("+00:00", "Z"), "limit": 10000,
               "adjustment": adjustment, "feed": feed, "sort": "asc"}
@@ -277,7 +293,10 @@ def fetch_alpaca(symbol: str, interval: str, start: pd.Timestamp | None = None, 
         if r.status_code != 200:
             hint = ""
             if r.status_code in (401, 403):
-                hint = " — 키를 확인하세요" + (" (무료 플랜에서 최근 SIP 시세가 막히면 --feed iex)" if feed == "sip" else "")
+                hint = (" — .env 의 APCA_API_KEY_ID·APCA_API_SECRET_KEY 를 확인하세요" if key_id else
+                        " — API 키가 없습니다: .env 에 APCA_API_KEY_ID·APCA_API_SECRET_KEY 를 넣으세요")
+                if feed == "sip" and r.status_code == 403:
+                    hint += " (무료 플랜에서 최근 SIP 시세가 막히면 --feed iex)"
             raise DataSourceError(f"Alpaca HTTP {r.status_code}: {r.text[:200]}{hint}")
         body = r.json()
         frames.append(parse_alpaca_bars(body.get("bars") or []))
@@ -295,6 +314,111 @@ def fetch_alpaca(symbol: str, interval: str, start: pd.Timestamp | None = None, 
         if interval == "1h":
             df = resample_rth(df, 60)
     return _finish(df, interval, now)
+
+
+# ---------------------------------------------------------------------- 분할 이력(야후)
+def yahoo_splits(symbol: str, session=None) -> tuple[list[tuple[pd.Timestamp, float]], pd.Timestamp | None]:
+    """[(분할 기준일(뉴욕 자정), 비율)], 상장일 — 분할 미반영 원가격을 야후와 같은 기준으로 맞출 때 쓴다."""
+    r = _get(_session(session), YAHOO_URL.format(symbol=symbol.upper()), headers={"User-Agent": UA},
+             params={"period1": 0, "period2": int(time.time()) + 86400, "interval": "1d", "events": "splits"})
+    try:
+        res = (r.json().get("chart", {}).get("result") or [None])[0] or {}
+    except ValueError:
+        raise DataSourceError(f"Yahoo 분할 이력 조회 실패: HTTP {r.status_code}") from None
+    out = []
+    for ev in (res.get("events", {}).get("splits") or {}).values():
+        num, den = float(ev.get("numerator") or 0), float(ev.get("denominator") or 0)
+        if num > 0 and den > 0:
+            day = pd.Timestamp(int(ev["date"]), unit="s", tz="UTC").tz_convert(NY).normalize()
+            out.append((day, num / den))
+    first = res.get("meta", {}).get("firstTradeDate")
+    listed = pd.Timestamp(int(first), unit="s", tz="UTC").tz_convert(NY).normalize() if first else None
+    return sorted(out), listed
+
+
+def apply_splits(df: pd.DataFrame, splits: list[tuple[pd.Timestamp, float]]) -> pd.DataFrame:
+    """분할 기준일 이전 봉의 가격 ÷ 비율, 거래량 × 비율."""
+    if df.empty or not splits:
+        return df
+    df = df.copy()
+    px = [c for c in ("open", "high", "low", "close") if c in df.columns]
+    for day, ratio in splits:
+        before = df.index < day
+        df.loc[before, px] = df.loc[before, px] / ratio
+        if "volume" in df.columns:
+            df.loc[before, "volume"] = (df.loc[before, "volume"] * ratio).round()
+    return df
+
+
+# ---------------------------------------------------------------------- Alpha Vantage
+def parse_alphavantage(payload: dict) -> pd.DataFrame:
+    key = next((k for k in payload if k.startswith("Time Series")), None)
+    if key is None:
+        return empty_bars()
+    ts = payload[key] or {}
+    if not ts:
+        return empty_bars()
+    names = {"1. open": "open", "2. high": "high", "3. low": "low", "4. close": "close", "5. volume": "volume"}
+    df = pd.DataFrame.from_dict(ts, orient="index").rename(columns=names)
+    df = df[[c for c in COLUMNS if c in df.columns]].apply(pd.to_numeric, errors="coerce")
+    idx = pd.to_datetime(df.index, format="%Y-%m-%d %H:%M:%S").tz_localize(NY)   # 응답은 US/Eastern
+    df.index = pd.DatetimeIndex(idx, name="datetime")
+    return df.sort_index()
+
+
+def fetch_alphavantage(symbol: str, interval: str, start: pd.Timestamp | None = None,
+                       end: pd.Timestamp | None = None, *, apikey: str, rth: bool = True,
+                       requests_per_minute: float = 5.0, skip_months: set[str] | frozenset = frozenset(),
+                       session=None, now: pd.Timestamp | None = None) -> pd.DataFrame:
+    """월 단위로 받아 합친다. 하루 한도 등으로 멈추면 PartialData(그때까지 받은 데이터 포함)를 던진다."""
+    interval = normalize_interval(interval)
+    base = "30m" if (interval == "1h" and rth) else ("5m" if interval == "10m" else interval)
+    if base not in AV_INTERVAL:
+        raise ValueError(f"Alpha Vantage 는 {interval} 간격을 지원하지 않습니다(가능: 1m 5m 10m 15m 30m 1h)")
+    if not apikey:
+        raise DataSourceError("Alpha Vantage API 키가 없습니다: .env 에 ALPHAVANTAGE_API_KEY 를 넣으세요")
+    s = _session(session)
+    now = now if now is not None else pd.Timestamp.now(tz=NY)
+    splits, listed = yahoo_splits(symbol, session=s)
+    lo = max(x for x in (start, listed, pd.Timestamp("2000-01-01", tz=NY)) if x is not None)
+    hi = min(end, now) if end is not None else now
+    if lo >= hi:
+        return empty_bars()
+    months = [str(m) for m in pd.period_range(lo.tz_localize(None), (hi - pd.Timedelta(seconds=1)).tz_localize(None),
+                                               freq="M") if str(m) not in skip_months]
+    limiter = RateLimiter(requests_per_minute / 60.0)
+    frames: list[pd.DataFrame] = []
+
+    def result() -> pd.DataFrame:
+        df = pd.concat(frames) if frames else empty_bars()
+        df = df[(df.index >= lo) & (df.index < hi)]
+        if rth:
+            df = filter_rth(df)
+            if interval == "1h":
+                df = resample_rth(df, 60)
+        if interval == "10m":
+            df = resample_rth(df, 10)
+        return _finish(apply_splits(df, splits), interval, now)
+
+    for i, month in enumerate(months):
+        limiter.acquire()
+        r = _get(s, AV_URL, params={
+            "function": "TIME_SERIES_INTRADAY", "symbol": symbol.upper(), "interval": AV_INTERVAL[base],
+            "month": month, "outputsize": "full", "adjusted": "false",
+            "extended_hours": "false" if rth else "true", "datatype": "json", "apikey": apikey})
+        try:
+            body = r.json()
+        except ValueError:
+            raise DataSourceError(f"Alpha Vantage HTTP {r.status_code}: {r.text[:200]}") from None
+        if "Error Message" in body:
+            raise DataSourceError(f"Alpha Vantage {month}: {body['Error Message'][:200]}")
+        part = parse_alphavantage(body)
+        if part.empty and ("Information" in body or "Note" in body):   # 하루·분당 한도, 유료 전용 기능 안내
+            msg = str(body.get("Information") or body.get("Note"))[:300]
+            raise PartialData(f"Alpha Vantage 가 {month} 에서 멈춤: {msg}", result(), len(months) - i)
+        frames.append(part)
+        log.info("Alpha Vantage %s %s %s: %d개", symbol, AV_INTERVAL[base], month, len(part))
+    return result()
 
 
 # ---------------------------------------------------------------------- TradingView

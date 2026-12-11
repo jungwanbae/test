@@ -178,8 +178,11 @@ def test_fetch_alpaca_extended_hours_uses_native_hour_bars():
 
 
 def test_fetch_alpaca_auth_error_and_missing_key():
-    with pytest.raises(it.DataSourceError, match="APCA_API_KEY_ID"):
-        it.fetch_alpaca("SOXX", "1m", key_id="", secret="", now=NOW)
+    seen = []
+    no_key = FakeSession(lambda m, u, kw: seen.append(kw["headers"]) or FakeResp(401, "Authorization Required"))
+    with pytest.raises(it.DataSourceError, match="API 키가 없습니다"):
+        it.fetch_alpaca("SOXX", "1m", key_id="", secret="", session=no_key, now=NOW)
+    assert seen == [{}]                     # 키가 없으면 인증 헤더 없이(프록시 주입 환경)
     sess = FakeSession(lambda *a: FakeResp(403, {"message": "forbidden"}))
     with pytest.raises(it.DataSourceError, match="403"):
         it.fetch_alpaca("SOXX", "1m", key_id="k", secret="s", session=sess, now=NOW)
@@ -299,5 +302,112 @@ def test_cli_intraday_yahoo(tmp_path, monkeypatch, capsys):
     assert rc == 0
     assert (tmp_path / "SOXX_1h_yahoo.csv").exists() and (tmp_path / "SOXL_1h_yahoo.csv").exists()
     assert "SOXL 1h [yahoo]" in capsys.readouterr().out
+    def fake_alpaca(*a, **k):
+        raise it.DataSourceError("Alpaca HTTP 401")
+
+    monkeypatch.setattr(it, "fetch_alpaca", fake_alpaca)
     rc = cli.main(["--env-file", str(tmp_path / "none.env"), "intraday", "--source", "alpaca", "--out", str(tmp_path)])
-    assert rc == 2   # 키 없음 → 한 줄 오류
+    assert rc == 2   # 인증 실패 → 한 줄 오류
+
+
+# ---------------------------------------------------------------------- Alpha Vantage
+def _av_body(rows, interval="30min"):
+    """rows: [(뉴욕 시각 문자열, 가격, 거래량)] — 실제 응답(데모 IBM 5min 2009-01)과 같은 구조."""
+    return {"Meta Data": {"1. Information": f"Intraday ({interval}) open, high, low, close prices and volume",
+                          "2. Symbol": "SOXL", "6. Time Zone": "US/Eastern"},
+            f"Time Series ({interval})": {t: {"1. open": str(p), "2. high": str(p + 1), "3. low": str(p - 1),
+                                              "4. close": str(p), "5. volume": str(v)} for t, p, v in rows}}
+
+
+def _yahoo_meta(splits, listed="2015-04-01"):
+    ev = {str(_ts(d)): {"date": _ts(d + " 09:30"), "numerator": n, "denominator": 1, "splitRatio": f"{n}:1"}
+          for d, n in splits}
+    return {"chart": {"result": [{"meta": {"firstTradeDate": _ts(listed + " 09:30")}, "timestamp": [],
+                                  "events": {"splits": ev}, "indicators": {"quote": [{}]}}], "error": None}}
+
+
+def test_parse_alphavantage_shape():
+    df = it.parse_alphavantage(_av_body([("2009-01-05 09:30:00", 45.3, 262057), ("2009-01-05 09:25:00", 45.2, 209)],
+                                        "5min"))
+    assert list(df.index) == [pd.Timestamp("2009-01-05 09:25", tz=NY), pd.Timestamp("2009-01-05 09:30", tz=NY)]
+    assert df["volume"].iloc[1] == 262057
+    assert it.parse_alphavantage({"Information": "limit"}).empty
+
+
+def test_fetch_alphavantage_months_splits_and_hourly():
+    av_calls = []
+
+    def handler(method, url, kw):
+        if "finance.yahoo.com" in url:
+            return FakeResp(200, _yahoo_meta([("2015-05-20", 4)]))
+        p = kw["params"]
+        av_calls.append(p)
+        assert p["interval"] == "30min" and p["adjusted"] == "false" and p["extended_hours"] == "false"
+        assert p["outputsize"] == "full" and p["apikey"] == "AVKEY"
+        rows = {"2015-04": [("2015-04-01 09:30:00", 80.0, 100), ("2015-04-01 10:00:00", 84.0, 100),
+                            ("2015-04-01 16:00:00", 99.0, 5000)],
+                "2015-05": [("2015-05-19 15:30:00", 88.0, 100), ("2015-05-20 09:30:00", 22.5, 400)],
+                "2015-06": [("2015-06-01 10:30:00", 23.0, 400)]}[p["month"]]
+        return FakeResp(200, _av_body(rows))
+
+    df = it.fetch_alphavantage("SOXL", "1h", pd.Timestamp("2010-01-01", tz=NY), pd.Timestamp("2015-07-01", tz=NY),
+                               apikey="AVKEY", session=FakeSession(handler), now=NOW)
+    assert [c["month"] for c in av_calls] == ["2015-04", "2015-05", "2015-06"]   # 상장 월부터
+    assert df.loc["2015-04-01 09:30", "open"] == 20.0 and df.loc["2015-04-01 09:30", "close"] == 21.0  # ÷4
+    assert df.loc["2015-04-01 09:30", "volume"] == 800                                         # ×4, 30분봉 2개
+    assert pd.Timestamp("2015-04-01 15:30", tz=NY) not in df.index      # 16:00 봉(장 마감 후)은 제외
+    assert df.loc["2015-05-19 15:30", "close"] == 22.0 and df.loc["2015-05-20 09:30", "close"] == 22.5
+
+
+def test_fetch_alphavantage_partial_on_daily_limit_and_skip():
+    def handler(method, url, kw):
+        if "finance.yahoo.com" in url:
+            return FakeResp(200, _yahoo_meta([], listed="2015-01-02"))
+        m = kw["params"]["month"]
+        if m == "2015-03":
+            return FakeResp(200, {"Information": "Our standard API rate limit is 25 requests per day."})
+        return FakeResp(200, _av_body([(f"{m}-02 10:00:00", 10.0, 1)]))
+
+    sess = FakeSession(handler)
+    with pytest.raises(it.PartialData) as e:
+        it.fetch_alphavantage("SOXX", "30m", pd.Timestamp("2015-01-01", tz=NY), pd.Timestamp("2015-05-01", tz=NY),
+                              apikey="k", skip_months={"2015-01"}, session=sess, now=NOW)
+    asked = [kw["params"]["month"] for _, u, kw in sess.calls if "alphavantage" in u]
+    assert asked == ["2015-02", "2015-03"]                              # 2015-01 건너뜀, 03 에서 한도
+    assert e.value.remaining == 2 and "25 requests per day" in str(e.value)
+    assert list(e.value.data.index) == [pd.Timestamp("2015-02-02 10:00", tz=NY)]
+
+
+def test_fetch_alphavantage_requires_key_and_reports_errors():
+    with pytest.raises(it.DataSourceError, match="ALPHAVANTAGE_API_KEY"):
+        it.fetch_alphavantage("SOXX", "1h", apikey="", now=NOW)
+
+    def handler(method, url, kw):
+        if "finance.yahoo.com" in url:
+            return FakeResp(200, _yahoo_meta([], listed="2015-01-02"))
+        return FakeResp(200, {"Error Message": "Invalid API call."})
+
+    with pytest.raises(it.DataSourceError, match="Invalid API call"):
+        it.fetch_alphavantage("SOXX", "1h", pd.Timestamp("2015-01-01", tz=NY), pd.Timestamp("2015-02-01", tz=NY),
+                              apikey="k", session=FakeSession(handler), now=NOW)
+
+
+def test_cli_alphavantage_resumes_and_saves_partial(tmp_path, monkeypatch, capsys):
+    from autotrader import cli
+    seen = []
+
+    def fake_av(sym, interval, start, end, apikey, rth, requests_per_minute, skip_months):
+        seen.append(set(skip_months))
+        idx = pd.DatetimeIndex([pd.Timestamp("2015-02-02 09:30", tz=NY)])
+        part = pd.DataFrame({"open": 1.0, "high": 1.0, "low": 1.0, "close": 1.0, "volume": 1}, index=idx)
+        raise it.PartialData("한도", part, remaining=7)
+
+    monkeypatch.setattr(it, "fetch_alphavantage", fake_av)
+    old = pd.DataFrame({"open": 1.0, "high": 1.0, "low": 1.0, "close": 1.0, "volume": 1},
+                       index=pd.DatetimeIndex([pd.Timestamp("2015-01-02 09:30", tz=NY)]))
+    it.save_bars(old, tmp_path / "SOXX_1h_alphavantage.csv")
+    rc = cli.main(["--env-file", str(tmp_path / "none.env"), "intraday", "--source", "alphavantage",
+                   "--symbols", "SOXX", "SOXL", "--out", str(tmp_path)])
+    assert rc == 0 and seen == [{"2015-01"}]                            # 한도에 걸리면 다음 종목은 다음 실행에
+    assert len(it.load_bars(tmp_path / "SOXX_1h_alphavantage.csv")) == 2
+    assert "남은 7개월" in capsys.readouterr().out

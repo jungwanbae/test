@@ -21,5 +21,8 @@ data/marcap/
 data/research/sleeveB_equity.csv
 data/us/
 data/cache_us/
-# Alpaca 장기 분봉(종목당 수십~수백 MB)은 커밋하지 않음 — 야후 파일(수백 KB)만 저장소에 둔다
-data/intraday/*_alpaca.*
+# 장기 1·2분봉(종목당 수십 MB 이상)은 커밋하지 않음 — 시간봉·10분봉은 저장소에 둔다
+data/intraday/*_1m_alpaca.*
+data/intraday/*_2m_alpaca.*
+data/intraday/*_1m_alphavantage.*
+data/intraday/*_2m_alphavantage.*

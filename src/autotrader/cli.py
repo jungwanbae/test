@@ -357,7 +357,8 @@ def cmd_sepa_scan(args) -> int:
 
 
 def cmd_intraday(args) -> int:
-    """미국 ETF 분·시간봉 수집(yahoo | alpaca | tradingview 내보내기 CSV) → 종목·간격·소스별 파일."""
+    """미국 ETF 분·시간봉 수집(yahoo | alpaca | alphavantage | tradingview CSV) → 종목·간격·소스별 파일."""
+    import pandas as pd
     from autotrader.config import env
     from autotrader.data import intraday as it
     load_dotenv(args.env_file)
@@ -369,12 +370,25 @@ def cmd_intraday(args) -> int:
             print("오류: --source tradingview 는 --symbols 와 같은 개수의 --file(내보낸 CSV)이 필요합니다")
             return 2
         for i, sym in enumerate(args.symbols):
+            path = it.output_path(args.out, sym, interval, args.source, args.format)
+            stopped = None
             if args.source == "yahoo":
                 df = it.fetch_yahoo(sym, interval, start, end, rth=args.rth)
             elif args.source == "alpaca":
                 df = it.fetch_alpaca(sym, interval, start, end, rth=args.rth, feed=args.feed,
                                      adjustment=args.adjustment, key_id=env("APCA_API_KEY_ID"),
                                      secret=env("APCA_API_SECRET_KEY"))
+            elif args.source == "alphavantage":
+                done: set[str] = set()      # 이미 받은 달은 건너뛴다(이번 달은 다시 받음)
+                if path.exists() and not args.no_merge:
+                    this_month = str(pd.Timestamp.now(tz=it.NY).tz_localize(None).to_period("M"))
+                    old = it.load_bars(path).index.tz_localize(None).to_period("M").unique()
+                    done = {str(m) for m in old} - {this_month}
+                try:
+                    df = it.fetch_alphavantage(sym, interval, start, end, apikey=env("ALPHAVANTAGE_API_KEY"),
+                                               rth=args.rth, requests_per_minute=args.av_rpm, skip_months=done)
+                except it.PartialData as e:
+                    df, stopped = e.data, e
             else:
                 df = it.read_tradingview_csv(args.file[i], interval)
                 if args.rth and interval != "1d":
@@ -382,13 +396,16 @@ def cmd_intraday(args) -> int:
                 if start is not None or end is not None:
                     lo = start if start is not None else df.index.min()
                     df = df[(df.index >= lo) & ((df.index < end) if end is not None else True)]
-            path = it.output_path(args.out, sym, interval, args.source, args.format)
             saved = it.save_bars(df, path, merge=not args.no_merge, close_only=args.close_only)
             miss = it.missing_bars(saved, interval) if args.rth else None
             gap = "" if miss is None or miss.empty else \
                 f" · 정규장 기준 결측 {int(miss['missing'].sum()):,}봉/{len(miss)}일"
             print(f"{sym.upper()} {interval} [{args.source}] 이번 {len(df):,}개 → {path}\n"
                   f"   저장 전체: {it.coverage(saved)}{gap}")
+            if stopped is not None:
+                print(f"   중단: {stopped}\n   남은 {stopped.remaining}개월은 같은 명령을 다시 실행하면 이어서 받습니다"
+                      "(받은 달은 건너뜀). 무료 키는 하루 25회입니다.")
+                return 0
     except (it.DataSourceError, ValueError) as e:
         if args.verbose:
             raise
@@ -462,8 +479,8 @@ def build_parser() -> argparse.ArgumentParser:
     ss.add_argument("--top", type=int, default=30)
     ss.set_defaults(func=cmd_sepa_scan)
 
-    it = sub.add_parser("intraday", help="미국 ETF 분·시간봉 수집(yahoo | alpaca | tradingview CSV)")
-    it.add_argument("--source", choices=["yahoo", "alpaca", "tradingview"], default="yahoo")
+    it = sub.add_parser("intraday", help="미국 ETF 분·시간봉 수집(yahoo | alpaca | alphavantage | tradingview CSV)")
+    it.add_argument("--source", choices=["yahoo", "alpaca", "alphavantage", "tradingview"], default="yahoo")
     it.add_argument("--symbols", nargs="+", default=["SOXX", "SOXL"])
     it.add_argument("--interval", default="1h", help="1m 2m 5m 10m 15m 30m 1h 1d (yahoo 1m=최근 30일, 2~30m=60일, 1h=730일, 1d=상장일부터)")
     it.add_argument("--start", help="뉴욕 시각 'YYYY-MM-DD[ HH:MM]' (기본: 소스가 주는 가장 이른 시점)")
@@ -472,6 +489,8 @@ def build_parser() -> argparse.ArgumentParser:
                     help="정규장(09:30~16:00)만 (--no-rth: 프리·애프터마켓 포함)")
     it.add_argument("--feed", default="sip", help="alpaca: sip(통합시세, 최근 15분 제외) | iex")
     it.add_argument("--adjustment", default="split", help="alpaca: raw | split | dividend | all")
+    it.add_argument("--av-rpm", type=float, default=5.0,
+                    help="alphavantage: 분당 요청 수(무료 5, 유료 플랜이면 75 등으로 올림)")
     it.add_argument("--file", nargs="+", help="tradingview: 'Export chart data' CSV (종목 순서대로)")
     it.add_argument("--out", default="data/intraday")
     it.add_argument("--format", choices=["csv", "parquet"], default="csv")

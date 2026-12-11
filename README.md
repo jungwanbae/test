@@ -224,11 +224,11 @@ autotrader triad                                     # 국내 30% : 미국 70%(Q
 
 ### 미국 ETF 분·시간봉 수집 (SOXX · SOXL)
 ```bash
-autotrader intraday --interval 1d      # 일봉 상장일부터(SOXX 2001~, SOXL 2010~), 배당 반영 수정종가 포함
 autotrader intraday --interval 1h      # 1시간봉 최근 2년(Yahoo, 키 불필요) → data/intraday/SOXX_1h_yahoo.csv 등
 autotrader intraday --interval 10m     # 10분봉 최근 60일
 autotrader intraday --interval 1m      # 1분봉 최근 30일(Yahoo) — 주기적으로 실행하면 기존 파일에 누적
-autotrader intraday --source alpaca --interval 1m --start 2016-01-01 --format parquet   # 2016년경~ 1분봉(무료 키)
+autotrader intraday --source alpaca --interval 1h --start 2016-01-01         # 2016년경~ 시간봉(무료 키)
+autotrader intraday --source alphavantage --interval 1h --end 2015-12-31     # 상장일~2015 시간봉(키, 하루 25회씩 이어받기)
 ```
 소스 비교·파일 형식·TradingView 내보내기 변환: [`docs/intraday_data.md`](docs/intraday_data.md)
 
@@ -264,7 +264,7 @@ src/autotrader/
 │                backtest.py(일별 시뮬레이터) · evaluate.py(IS/OOS·DSR) · live.py(실거래 종목 선정)
 ├── strategy/    triad.py(QUAD·TRIAD 신호: 미국 레그 + 고금리 대비형 코스피) · multi_sleeve.py(MSAP) · risk_parity.py(ERC) · amr.py · signals.py
 ├── research/    data.py(원화 일별 멀티에셋·레버리지 합성) · tournament.py(전설적 전략 31개·확인형 역발상)
-├── data/        krw_assets.py(원화 멀티에셋) · research.py · loader.py · intraday.py(미국 ETF 분·시간봉: Yahoo·Alpaca·TradingView)
+├── data/        krw_assets.py(원화 멀티에셋) · research.py · loader.py · intraday.py(미국 ETF 분·시간봉: Yahoo·Alpaca·Alpha Vantage·TradingView)
 ├── brokers/     nh_plug.py(국내) · nh_plug_overseas.py(해외/미국) · kis.py · paper.py
 ├── execution/   engine.py(실행·스케줄러) · us_engine.py(미국 레그, NYSE 달력·ET) · state.py(SQLite)
 ├── portfolio/   rebalancer.py · risk.py
