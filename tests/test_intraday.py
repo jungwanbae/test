@@ -411,3 +411,15 @@ def test_cli_alphavantage_resumes_and_saves_partial(tmp_path, monkeypatch, capsy
     assert rc == 0 and seen == [{"2015-01"}]                            # 한도에 걸리면 다음 종목은 다음 실행에
     assert len(it.load_bars(tmp_path / "SOXX_1h_alphavantage.csv")) == 2
     assert "남은 7개월" in capsys.readouterr().out
+
+
+def test_fetch_alphavantage_premium_only_is_an_error_not_resume():
+    def handler(method, url, kw):
+        if "finance.yahoo.com" in url:
+            return FakeResp(200, _yahoo_meta([], listed="2015-01-02"))
+        return FakeResp(200, {"Information": "Thank you for using Alpha Vantage! This is a premium endpoint."})
+
+    with pytest.raises(it.DataSourceError, match="유료 전용") as e:
+        it.fetch_alphavantage("SOXX", "1h", pd.Timestamp("2015-01-01", tz=NY), pd.Timestamp("2015-03-01", tz=NY),
+                              apikey="k", session=FakeSession(handler), now=NOW)
+    assert not isinstance(e.value, it.PartialData)

@@ -16,8 +16,8 @@ autotrader intraday --interval 5m --no-rth         # 5분봉, 프리·애프터�
 # Alpaca(무료 계정 키 필요): 2016년경부터의 시간봉
 autotrader intraday --source alpaca --interval 1h --start 2016-01-01
 
-# Alpha Vantage(키 필요): 2016년 이전 시간봉(SOXX 2001-07~, SOXL 2010-03~), 한도에 걸리면 다음 날 같은 명령으로 이어받기
-autotrader intraday --source alphavantage --interval 1h --end 2015-12-31
+# Alpha Vantage(유료 플랜 키): 2016년 이전 시간봉(SOXX 2001-07~, SOXL 2010-03~)
+autotrader intraday --source alphavantage --interval 1h --end 2015-12-31 --av-rpm 75
 ```
 
 저장소에는 2026-12-10 장 마감까지 받은 파일이 들어 있습니다.
@@ -39,7 +39,7 @@ autotrader intraday --source alphavantage --interval 1h --end 2015-12-31
 |---|---|---|
 | 최근 2년 | Yahoo | 키 불필요, 즉시 |
 | **2016 ~ 현재** | **Alpaca** | 무료 키, 종목당 1~2분 |
-| **상장일 ~ 2015** (SOXX 2001-07~, SOXL 2010-03~) | **Alpha Vantage** | 키 필요, 한 달치 = 1회 요청. SOXX 174개월 + SOXL 70개월 = **244회** → 무료 키(하루 25회)로 약 10일, 유료 플랜이면 몇 분 |
+| **상장일 ~ 2015** (SOXX 2001-07~, SOXL 2010-03~) | **Alpha Vantage** | **유료 플랜 필요**(무료 키는 과거 달 조회가 막힘, 2026-12 확인). 한 달치 = 1회 요청, SOXX 174개월 + SOXL 70개월 = 244회 → 분당 75회 플랜이면 몇 분 |
 
 - **SOXL 은 2010-03-11 상장**이라 어떤 소스로도 그 이전 데이터는 없습니다(SOXX 는 2001-07-13 상장).
 - Yahoo 는 730일보다 오래된 1시간봉 요청을 거부합니다(확인함).
@@ -52,7 +52,7 @@ autotrader intraday --source alphavantage --interval 1h --end 2015-12-31
 |---|---|---|---|---|---|
 | **Yahoo Finance** (기본) | 없음 | 최근 **30일** | 최근 60일 | 최근 **730일** | 2·5·15·30분봉도 최근 60일. 비공식 엔드포인트라 예고 없이 바뀌거나 막힐 수 있음(개인 연구용) |
 | **Alpaca** | 무료 계정 API 키 | **2016년경~** | 2016년경~ | 2016년경~ | 무료(Basic) 플랜도 최근 15분을 뺀 SIP(전 거래소 통합) 과거 시세를 유료와 똑같이 제공. 분당 200회 |
-| **Alpha Vantage** | API 키(무료 하루 25회) | **2000-01~** | 2000-01~ | 2000-01~ | 한 요청 = 한 종목·한 달치. 받은 달은 건너뛰고 이어받기 |
+| **Alpha Vantage** | **유료 플랜** 키(무료 키는 최근 데이터만) | **2000-01~** | 2000-01~ | 2000-01~ | 한 요청 = 한 종목·한 달치. 받은 달은 건너뛰고 이어받기 |
 | **TradingView** | 유료 플랜(Essential 이상)의 차트 데이터 내보내기 | 차트에 불러온 만큼 | 〃 | 〃 | 공식 시세 API가 없음 → 내보낸 CSV를 같은 형식으로 변환 |
 
 - **긴 분봉 이력이 필요하면 Alpaca** 가 사실상 유일한 무료 경로입니다. Yahoo 1분봉은 30일까지만 주므로,
@@ -121,16 +121,18 @@ datetime,datetime_kst,open,high,low,close,volume
 
 ## 6. Alpha Vantage (2016년 이전 시간봉)
 
-1. [alphavantage.co](https://www.alphavantage.co/support/#api-key) 에서 키 발급 → `.env` 에 `ALPHAVANTAGE_API_KEY=...`
-2. 수집(2015년까지만 받고 2016년 이후는 Alpaca 로):
+1. **무료 키로는 안 됩니다.** 2026-12 에 무료 키로 시험하니 과거 달(`month`) 조회는 옵션을 줄여도
+   "This is a premium endpoint"(유료 전용)로 거절됐습니다. 무료 키로는 최근 데이터만 받을 수 있어 Alpaca 가 낫습니다.
+2. [유료 플랜](https://www.alphavantage.co/premium/)(분당 75회 플랜이 월 약 50달러로 알려져 있음, 가입 전 확인) 키를 `.env` 의
+   `ALPHAVANTAGE_API_KEY` 에 넣고 수집(2015년까지만 받고 2016년 이후는 Alpaca 로):
    ```bash
-   autotrader intraday --source alphavantage --interval 1h --end 2015-12-31
+   autotrader intraday --source alphavantage --interval 1h --end 2015-12-31 --av-rpm 75
    ```
 - 한 요청에 한 종목·한 달치를 받습니다(정규장 30분봉 → 09:30 기준 1시간봉으로 묶음). 시작은 자동으로 상장 월입니다.
-- 무료 키 한도(하루 25회)에 걸리면 **받은 데까지 저장하고 멈춥니다.** 다음 날 같은 명령을 실행하면 이미 받은 달은 건너뛰고 이어 받습니다
-  (SOXX·SOXL 합계 244개월 → 약 10일). 유료 플랜이면 `--av-rpm 75` 로 몇 분 안에 끝납니다.
+- 요청 한도에 걸리면 **받은 데까지 저장하고 멈춥니다.** 같은 명령을 다시 실행하면 이미 받은 달은 건너뛰고 이어 받습니다.
+  유료 전용 거절은 기다려도 풀리지 않으므로 이어받기 대신 오류로 끝납니다.
 - 응답 형식·시각 기준(봉 시작 시각, 미국 동부시각)은 Alpha Vantage 공개 데모 응답으로 확인했습니다.
-  무료 키로 과거 달(`month`) 조회가 허용되는지는 키가 없어 확인하지 못했습니다. 막히면 유료 전용이라는 안내와 함께 멈춥니다.
+  유료 키로 실제 SOXX·SOXL 을 받아 보지는 못했습니다.
 
 ## 7. TradingView 내보낸 CSV 변환
 

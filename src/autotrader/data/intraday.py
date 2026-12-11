@@ -9,8 +9,8 @@
                   adjustment=split 로 받아 야후와 같은 기준(분할 반영·배당 미반영)으로 맞춘다.
                   Alpaca 기본 1시간봉은 정시 기준(09:00 봉 = 09:00~10:00, 프리마켓 30분 포함)이라,
                   정규장(rth)에서는 30분봉을 받아 09:30 기준 1시간봉으로 다시 묶는다(야후와 같은 칸).
-  * alphavantage: API 키 필요. 한 요청에 한 달치(month=YYYY-MM, 2000-01~). 무료 키는 하루 25회라 여러 날에 나눠 받는다
-                  (받은 달은 건너뛰고 이어서 받음). 원가격(adjusted=false)을 받아 야후의 분할 이력으로 분할만 반영한다.
+  * alphavantage: 유료 플랜 키 필요(무료 키는 과거 달 조회가 유료 전용으로 막힘, 2026-12 확인). 한 요청에 한 달치
+                  (month=YYYY-MM, 2000-01~). 한도에 걸리면 받은 데까지 저장하고, 다시 실행하면 받은 달은 건너뛴다. 원가격(adjusted=false)을 받아 야후의 분할 이력으로 분할만 반영한다.
                   정규장 1시간봉은 30분봉을 받아 09:30 기준으로 묶는다. 봉 시각은 시작 시각(데모 응답으로 확인).
   * tradingview : 공식 시세 API 가 없어, 차트의 'Export chart data' CSV 를 읽어 같은 형식으로 변환한다.
 
@@ -415,6 +415,9 @@ def fetch_alphavantage(symbol: str, interval: str, start: pd.Timestamp | None = 
         part = parse_alphavantage(body)
         if part.empty and ("Information" in body or "Note" in body):   # 하루·분당 한도, 유료 전용 기능 안내
             msg = str(body.get("Information") or body.get("Note"))[:300]
+            if "premium" in msg.lower() and not frames:   # 기다려도 풀리지 않음 → 이어받기 안내 대신 오류
+                raise DataSourceError("Alpha Vantage: 무료 키로는 과거 달(month) 분·시간봉 조회가 막혀 있습니다(유료 전용 — "
+                                      "2026-12 확인). 유료 플랜 키로 --av-rpm 75 등을 주고 실행하세요")
             raise PartialData(f"Alpha Vantage 가 {month} 에서 멈춤: {msg}", result(), len(months) - i)
         frames.append(part)
         log.info("Alpha Vantage %s %s %s: %d개", symbol, AV_INTERVAL[base], month, len(part))
