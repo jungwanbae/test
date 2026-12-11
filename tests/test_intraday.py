@@ -1,0 +1,259 @@
+"""분·시간봉 수집(intraday) — 네트워크 없이 가짜 응답으로 검증."""
+from datetime import date
+
+import pandas as pd
+import pytest
+from conftest import FakeResp, FakeSession
+
+from autotrader.data import intraday as it
+
+NY = it.NY
+NOW = pd.Timestamp("2026-12-11 12:00", tz=NY)
+
+
+@pytest.fixture(autouse=True)
+def _no_wait(monkeypatch):
+    """요청 간격 제한·재시도 대기 없이 실행."""
+    class NoLimit:
+        def __init__(self, *a, **k):
+            pass
+
+        def acquire(self):
+            pass
+
+    monkeypatch.setattr(it, "RateLimiter", NoLimit)
+    monkeypatch.setattr(it.time, "sleep", lambda s: None)
+
+
+def _ts(s: str) -> int:
+    return int(pd.Timestamp(s, tz=NY).timestamp())
+
+
+def _yahoo_body(times, closes, vol=100):
+    n = len(times)
+    return {"chart": {"result": [{"meta": {}, "timestamp": [_ts(t) for t in times], "indicators": {"quote": [{
+        "open": closes, "high": [c + 0.5 if c is not None else None for c in closes],
+        "low": [c - 0.5 if c is not None else None for c in closes], "close": closes, "volume": [vol] * n}]}}],
+        "error": None}}
+
+
+def test_normalize_interval():
+    assert it.normalize_interval("60m") == "1h"
+    assert it.normalize_interval("1Min") == "1m"
+    assert it.normalize_interval("1Hour") == "1h"
+    assert it.normalize_interval("1d") == "1d"
+    with pytest.raises(ValueError):
+        it.normalize_interval("3m")
+
+
+def test_parse_time_date_only_end_is_inclusive():
+    assert it.parse_time("2026-12-01", end=True) == pd.Timestamp("2026-12-02", tz=NY)
+    assert it.parse_time("2026-12-01 10:30") == pd.Timestamp("2026-12-01 10:30", tz=NY)
+    assert it.parse_time(None) is None
+
+
+def test_early_close_rules():
+    assert it.is_early_close(date(2026, 11, 27))       # 추수감사절 다음 날
+    assert it.is_early_close(date(2026, 12, 24))       # 목요일
+    assert it.is_early_close(date(2025, 7, 3))         # 목요일
+    assert not it.is_early_close(date(2026, 7, 3))     # 금요일 → 휴장(7/4 토요일 대체)
+    assert not it.is_early_close(date(2021, 12, 24))   # 금요일 → 휴장
+    assert not it.is_early_close(date(2026, 12, 10))
+
+
+def test_filter_rth_and_early_close():
+    idx = pd.DatetimeIndex(pd.to_datetime([
+        "2026-12-10 09:29", "2026-12-10 09:30", "2026-12-10 15:59", "2026-12-10 16:00",
+        "2026-11-27 12:59", "2026-11-27 13:00", "2026-12-12 10:00"]).tz_localize(NY))
+    df = pd.DataFrame({c: 1.0 for c in it.COLUMNS}, index=idx)
+    kept = [t.strftime("%m-%d %H:%M") for t in it.filter_rth(df).index]
+    assert kept == ["12-10 09:30", "12-10 15:59", "11-27 12:59"]   # 토요일 12-12 제외
+
+
+def test_resample_rth_aligns_to_0930():
+    idx = pd.date_range("2026-12-10 09:30", "2026-12-10 15:30", freq="30min", tz=NY)
+    df = pd.DataFrame({"open": range(13), "high": range(13), "low": range(13), "close": range(13),
+                       "volume": [10] * 13}, index=idx, dtype=float)
+    h = it.resample_rth(df, 60)
+    assert [t.strftime("%H:%M") for t in h.index] == ["09:30", "10:30", "11:30", "12:30", "13:30", "14:30", "15:30"]
+    assert h.loc["2026-12-10 09:30", "open"] == 0 and h.loc["2026-12-10 09:30", "close"] == 1
+    assert h.loc["2026-12-10 09:30", "volume"] == 20
+    assert h.loc["2026-12-10 15:30", "close"] == 12 and h.loc["2026-12-10 15:30", "volume"] == 10   # 마지막 30분
+
+
+def test_fetch_yahoo_1m_chunks_and_drops_trailing_quote_row():
+    calls = []
+
+    def handler(method, url, kw):
+        p = kw["params"]
+        calls.append(p)
+        assert p["interval"] == "1m" and p["includePrePost"] == "false"
+        assert kw["headers"]["User-Agent"].startswith("Mozilla")
+        t0 = pd.Timestamp(p["period1"], unit="s", tz="UTC").tz_convert(NY)
+        day = t0.normalize() + pd.Timedelta(days=1)
+        while day.weekday() >= 5:
+            day += pd.Timedelta(days=1)
+        d = day.strftime("%Y-%m-%d")
+        # 정상 봉 2개 + NaN 봉 + 응답 끝 '현재가' 행(다른 날짜, 초 단위 시각)
+        return FakeResp(200, _yahoo_body([f"{d} 09:30", f"{d} 09:31", f"{d} 09:32", "2026-12-11 11:59:30"],
+                                         [10.0, 10.1, None, 99.0]))
+
+    df = it.fetch_yahoo("soxl", "1m", session=FakeSession(handler), now=NOW)
+    assert len(calls) == 5                                   # 29일 / 7일 = 5회 분할
+    span = [(pd.Timestamp(p["period2"], unit="s") - pd.Timestamp(p["period1"], unit="s")).days for p in calls]
+    assert max(span) <= 7
+    assert 99.0 not in df["close"].values                    # '현재가' 행 제거
+    assert df["close"].notna().all() and set(df.index.strftime("%H:%M")) == {"09:30", "09:31"}
+    assert df["volume"].dtype == "int64"
+
+
+def test_fetch_yahoo_clamps_start_and_maps_hourly():
+    seen = {}
+
+    def handler(method, url, kw):
+        seen.update(kw["params"])
+        return FakeResp(200, _yahoo_body(["2026-12-10 09:30", "2026-12-10 15:30", "2026-12-11 11:30"], [1.0, 2.0, 3.0]))
+
+    df = it.fetch_yahoo("SOXX", "1h", pd.Timestamp("2015-01-01", tz=NY), session=FakeSession(handler), now=NOW)
+    assert seen["interval"] == "60m"
+    assert pd.Timestamp(seen["period1"], unit="s", tz="UTC") > NOW - pd.Timedelta(days=730)
+    # 11:30 봉은 12:30 에 끝나므로 아직 미완성(now=12:00) → 제외
+    assert list(df["close"]) == [1.0, 2.0]
+    # 마지막 15:30 봉은 16:00 장 마감에 완성 → 16:05 실행 시 포함
+    after_close = pd.Timestamp("2026-12-10 16:05", tz=NY)
+    df = it.fetch_yahoo("SOXX", "1h", session=FakeSession(handler), now=after_close)
+    assert df.index[-1] == pd.Timestamp("2026-12-10 15:30", tz=NY)
+
+
+def test_fetch_yahoo_error_message():
+    body = {"chart": {"result": None, "error": {"code": "Unprocessable Entity",
+                                                "description": "1m data not available for startTime"}}}
+    with pytest.raises(it.DataSourceError, match="1m data not available"):
+        it.fetch_yahoo("SOXL", "1m", session=FakeSession(lambda *a: FakeResp(422, body)), now=NOW)
+
+
+def _alpaca_bar(t, c):
+    return {"t": pd.Timestamp(t, tz=NY).tz_convert("UTC").strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "o": c, "h": c + 1, "l": c - 1, "c": c, "v": 1000, "n": 5, "vw": c}
+
+
+def test_fetch_alpaca_paginates_and_builds_rth_hourly():
+    pages = [
+        {"bars": [_alpaca_bar("2026-12-10 09:00", 1.0), _alpaca_bar("2026-12-10 09:30", 10.0),
+                  _alpaca_bar("2026-12-10 10:00", 11.0)], "symbol": "SOXL", "next_page_token": "abc"},
+        {"bars": [_alpaca_bar("2026-12-10 10:30", 12.0), _alpaca_bar("2026-12-10 15:30", 15.0),
+                  _alpaca_bar("2026-12-10 16:00", 99.0)], "symbol": "SOXL", "next_page_token": None},
+    ]
+    calls = []
+
+    def handler(method, url, kw):
+        calls.append(kw)
+        assert url.endswith("/v2/stocks/SOXL/bars")
+        assert kw["headers"]["APCA-API-KEY-ID"] == "kid" and kw["headers"]["APCA-API-SECRET-KEY"] == "sec"
+        return FakeResp(200, pages[len(calls) - 1])
+
+    df = it.fetch_alpaca("soxl", "1h", pd.Timestamp("2026-12-10", tz=NY), key_id="kid", secret="sec",
+                         session=FakeSession(handler), now=NOW)
+    p0 = calls[0]["params"]
+    assert p0["timeframe"] == "30Min" and p0["adjustment"] == "split" and p0["feed"] == "sip"
+    assert pd.Timestamp(p0["end"]) <= NOW - it.SIP_DELAY          # 무료 플랜: 최근 15분 SIP 제외
+    assert "page_token" not in p0 and calls[1]["params"]["page_token"] == "abc"
+    assert [t.strftime("%H:%M") for t in df.index] == ["09:30", "10:30", "15:30"]
+    assert list(df["close"]) == [11.0, 12.0, 15.0]                 # 09:00 프리마켓·16:00 애프터 제외
+    assert df.loc["2026-12-10 09:30", "volume"] == 2000
+
+
+def test_fetch_alpaca_extended_hours_uses_native_hour_bars():
+    seen = {}
+
+    def handler(method, url, kw):
+        seen.update(kw["params"])
+        return FakeResp(200, {"bars": [_alpaca_bar("2026-12-10 08:00", 1.0)], "next_page_token": None})
+
+    df = it.fetch_alpaca("SOXX", "1h", pd.Timestamp("2026-12-10", tz=NY), key_id="k", secret="s", rth=False,
+                         feed="iex", session=FakeSession(handler), now=NOW)
+    assert seen["timeframe"] == "1Hour" and seen["feed"] == "iex"
+    assert len(df) == 1
+
+
+def test_fetch_alpaca_auth_error_and_missing_key():
+    with pytest.raises(it.DataSourceError, match="APCA_API_KEY_ID"):
+        it.fetch_alpaca("SOXX", "1m", key_id="", secret="", now=NOW)
+    sess = FakeSession(lambda *a: FakeResp(403, {"message": "forbidden"}))
+    with pytest.raises(it.DataSourceError, match="403"):
+        it.fetch_alpaca("SOXX", "1m", key_id="k", secret="s", session=sess, now=NOW)
+    with pytest.raises(ValueError):
+        it.fetch_alpaca("SOXX", "2m", key_id="k", secret="s", now=NOW)
+
+
+def test_get_retries_on_429():
+    seq = [FakeResp(429, "slow down"), FakeResp(200, {"bars": [], "next_page_token": None})]
+    sess = FakeSession(lambda *a: seq.pop(0))
+    df = it.fetch_alpaca("SOXX", "1m", pd.Timestamp("2026-12-10", tz=NY), key_id="k", secret="s",
+                         session=sess, now=NOW)
+    assert df.empty and len(sess.calls) == 2
+
+
+def test_tradingview_csv_unix_and_iso(tmp_path):
+    unix = tmp_path / "tv_unix.csv"
+    unix.write_text("time,open,high,low,close,Volume\n"
+                    f"{_ts('2026-12-10 09:30')},1,2,0.5,1.5,100\n{_ts('2026-12-10 09:31')},1.5,2,1,1.8,50\n")
+    a = it.read_tradingview_csv(unix, "1m")
+    assert list(a["close"]) == [1.5, 1.8] and list(a["volume"]) == [100, 50]
+    assert a.index[0] == pd.Timestamp("2026-12-10 09:30", tz=NY)
+
+    iso = tmp_path / "tv_iso.csv"
+    iso.write_text("time,open,high,low,close,Plot\n2026-12-10T09:30:00-05:00,1,2,0.5,1.5,7\n")
+    b = it.read_tradingview_csv(iso, "1m")
+    assert b.index[0] == pd.Timestamp("2026-12-10 09:30", tz=NY) and b["volume"].iloc[0] == 0
+
+    bad = tmp_path / "bad.csv"
+    bad.write_text("a,b\n1,2\n")
+    with pytest.raises(it.DataSourceError):
+        it.read_tradingview_csv(bad, "1m")
+
+
+def test_save_bars_merges_and_roundtrips(tmp_path):
+    idx1 = pd.date_range("2026-12-09 09:30", periods=3, freq="1min", tz=NY)
+    idx2 = pd.date_range("2026-12-09 09:32", periods=3, freq="1min", tz=NY)
+    mk = lambda idx, c: pd.DataFrame({"open": c, "high": c, "low": c, "close": c, "volume": 1}, index=idx)  # noqa
+    for fmt in ("csv", "parquet"):
+        p = it.output_path(tmp_path, "soxl", "1m", "yahoo", fmt)
+        assert p.name == f"SOXL_1m_yahoo.{fmt}"
+        it.save_bars(mk(idx1, 1.0), p)
+        out = it.save_bars(mk(idx2, 2.0), p)
+        back = it.load_bars(p)
+        assert len(out) == len(back) == 5
+        assert back.loc["2026-12-09 09:32", "close"] == 2.0                # 같은 시각은 새 값
+        assert str(back.index.tz) == NY
+    p = tmp_path / "close.csv"
+    it.save_bars(mk(idx1, 1.0), p, close_only=True)
+    assert p.read_text().splitlines()[0] == "datetime,close"
+    assert p.read_text().splitlines()[1] == "2026-12-09 09:30:00-05:00,1.0"
+
+
+def test_missing_bars_report():
+    idx = pd.date_range("2026-12-09 09:30", "2026-12-09 15:30", freq="60min", tz=NY).delete(2)
+    half = pd.date_range("2026-11-27 09:30", "2026-11-27 12:30", freq="60min", tz=NY)
+    df = pd.DataFrame({c: 1.0 for c in it.COLUMNS}, index=idx.append(half).sort_values())
+    m = it.missing_bars(df, "1h", now=NOW)
+    assert list(m.index) == [pd.Timestamp("2026-12-09", tz=NY)]
+    assert m.iloc[0].tolist() == [7, 6, 1]                               # 조기폐장일(4개)은 정상
+
+
+def test_cli_intraday_yahoo(tmp_path, monkeypatch, capsys):
+    from autotrader import cli
+
+    def fake_fetch(sym, interval, start, end, rth):
+        idx = pd.date_range("2026-12-10 09:30", periods=7, freq="60min", tz=NY)
+        return pd.DataFrame({"open": 1.0, "high": 1.0, "low": 1.0, "close": 1.0, "volume": 5}, index=idx)
+
+    monkeypatch.setattr(it, "fetch_yahoo", fake_fetch)
+    monkeypatch.delenv("APCA_API_KEY_ID", raising=False)
+    monkeypatch.delenv("APCA_API_SECRET_KEY", raising=False)
+    rc = cli.main(["--env-file", str(tmp_path / "none.env"), "intraday", "--out", str(tmp_path)])
+    assert rc == 0
+    assert (tmp_path / "SOXX_1h_yahoo.csv").exists() and (tmp_path / "SOXL_1h_yahoo.csv").exists()
+    assert "SOXL 1h [yahoo]" in capsys.readouterr().out
+    rc = cli.main(["--env-file", str(tmp_path / "none.env"), "intraday", "--source", "alpaca", "--out", str(tmp_path)])
+    assert rc == 2   # 키 없음 → 한 줄 오류
