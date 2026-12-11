@@ -20,10 +20,12 @@ autotrader intraday --source alpaca --interval 1h --start 2016-01-01
 autotrader intraday --source alphavantage --interval 1h --end 2015-12-31
 ```
 
-저장소에는 2026-12-10 장 마감까지 받은 Yahoo 파일이 들어 있습니다.
+저장소에는 2026-12-10 장 마감까지 받은 파일이 들어 있습니다.
 
 | 파일 | 기간 | 봉 개수 |
 |---|---|---:|
+| **`data/intraday/SOXX_1h_alpaca.csv`** | **2016-01-04 ~ 2026-12-10 (2,751거래일, 결측 0)** | 19,191 |
+| **`data/intraday/SOXL_1h_alpaca.csv`** | **2016-01-04 ~ 2026-12-10 (2,751거래일, 결측 0)** | 19,191 |
 | `data/intraday/SOXX_1h_yahoo.csv` | 2024-12-11 ~ 2026-12-10 (501거래일) | 3,478 |
 | `data/intraday/SOXL_1h_yahoo.csv` | 2024-12-11 ~ 2026-12-10 (501거래일) | 3,477 |
 | `data/intraday/SOXX_10m_yahoo.csv` | 2026-10-12 ~ 2026-12-10 (43거래일) | 1,659 |
@@ -41,6 +43,8 @@ autotrader intraday --source alphavantage --interval 1h --end 2015-12-31
 
 - **SOXL 은 2010-03-11 상장**이라 어떤 소스로도 그 이전 데이터는 없습니다(SOXX 는 2001-07-13 상장).
 - Yahoo 는 730일보다 오래된 1시간봉 요청을 거부합니다(확인함).
+- Alpaca 시간봉과 Yahoo 시간봉이 겹치는 2년(약 3,480개)을 비교하면 종가 차이 중앙값 0.003% 이하, 99%가 0.05% 이내였습니다.
+  큰 차이는 Yahoo 쪽 결측일(2026-01-30)뿐이라, 겹치는 구간은 Alpaca 파일을 쓰는 것이 낫습니다.
 
 ## 2. 데이터 소스 비교
 
