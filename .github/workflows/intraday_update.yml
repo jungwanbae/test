@@ -1,4 +1,5 @@
-# 장이 열린 날마다 SOXX·SOXL 정규장 1분봉·1시간봉을 Alpaca 에서 받아 data/intraday/*_alpaca.csv 에 이어 붙이고 커밋한다.
+# 장이 열린 날마다 SOXX·SOXL·QQQ 정규장 1분봉·1시간봉과 공식 일봉을 Alpaca 에서 받아 data/intraday/*_alpaca.csv 에 이어 붙이고 커밋한다.
+# U1 밤 알림 계산 스크립트(d_us.py v11)가 다음 날 아침 이 파일들(일봉: 전일 시가·고가·저가·종가, SOXL 1분봉: 어제 기준가 도달 시각)을 읽는다.
 # 준비: 저장소 Settings → Secrets and variables → Actions 에 APCA_API_KEY_ID, APCA_API_SECRET_KEY 등록.
 # 스케줄은 기본 브랜치에 있는 이 파일만 실행된다. 휴장일에는 새 봉이 없어 커밋하지 않는다.
 name: intraday-update
@@ -24,7 +25,7 @@ jobs:
         run: |
           pip install numpy pandas requests PyYAML pyarrow
           pip install -e . --no-deps
-      - name: 분봉·시간봉 이어 받기
+      - name: 분봉·시간봉·일봉 이어 받기
         env:
           APCA_API_KEY_ID: ${{ secrets.APCA_API_KEY_ID }}
           APCA_API_SECRET_KEY: ${{ secrets.APCA_API_SECRET_KEY }}
@@ -32,13 +33,15 @@ jobs:
           if [ -z "$APCA_API_KEY_ID" ] || [ -z "$APCA_API_SECRET_KEY" ]; then
             echo "::error::저장소 Secrets 에 APCA_API_KEY_ID / APCA_API_SECRET_KEY 를 등록하세요"; exit 1
           fi
-          autotrader intraday --source alpaca --interval 1m --update --start 2025-12-18
-          autotrader intraday --source alpaca --interval 1h --update --start 2016-01-01
+          S="SOXX SOXL QQQ"
+          autotrader intraday --source alpaca --symbols $S --interval 1m --update --start 2025-12-18
+          autotrader intraday --source alpaca --symbols $S --interval 1h --update --start 2016-01-01
+          autotrader intraday --source alpaca --symbols $S --interval 1d --update --start 2016-01-01
       - name: 커밋
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add data/intraday/*_alpaca.csv
           if git diff --cached --quiet; then echo "새 데이터 없음(휴장일)"; exit 0; fi
-          git commit -m "data: SOXX·SOXL 분봉·시간봉 갱신 $(TZ=America/New_York date +%F)"
+          git commit -m "data: SOXX·SOXL·QQQ 분봉·시간봉·일봉 갱신 $(TZ=America/New_York date +%F)"
           git push

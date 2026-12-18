@@ -150,7 +150,10 @@ datetime,datetime_kst,open,high,low,close,volume
 ## 8. 매일 자동 추가 (GitHub Actions)
 
 `.github/workflows/intraday_update.yml` 이 **평일 22:37 UTC**(뉴욕 장 마감 1시간 반쯤 뒤, 한국 다음 날 07:37)에 실행되어
-SOXX·SOXL 의 그날 정규장 **1분봉과 1시간봉**을 Alpaca 에서 받아 `data/intraday/*_alpaca.csv` 에 이어 붙이고 커밋합니다.
+SOXX·SOXL·QQQ 의 그날 정규장 **1분봉·1시간봉과 공식 일봉**을 Alpaca 에서 받아 `data/intraday/*_alpaca.csv` 에 이어 붙이고 커밋합니다.
+
+- 일봉(`*_1d_alpaca.csv`)의 시가·종가는 개장·마감 단일가(공식 값)입니다. 1분봉으로 묶은 하루 고가·저가는 일봉과 같지만, 종가는 마감 단일가 때문에 몇 센트 다를 수 있습니다.
+- **U1 밤 알림**(예약 작업)이 다음 날 아침 이 파일을 기본 브랜치에서 읽어 전일 SOXX·QQQ 시세와 어제 SOXL 기준가 도달 시각을 씁니다. 자동 갱신이 멈추면 알림은 웹 시세표로 돌아가고 그렇게 밝힙니다.
 
 - 휴장일에는 새 봉이 없어 커밋하지 않습니다. 며칠 실행이 빠져도 파일의 마지막 날부터 받으므로 빈틈이 생기지 않습니다(`--update`).
 - 준비(한 번만):
@@ -172,4 +175,4 @@ h1 = minute_bars("SOXX", interval="1h")                        # 1분봉 → 1�
 ```
 - Alpaca 1분봉 파일을 우선 쓰고, 없으면 Yahoo 1분봉을 씁니다. 열: open, high, low, close, volume.
 - 마지막 봉이 5영업일보다 오래되면 경고 로그를 남깁니다(자동 갱신이 멈췄는지 확인용).
-- 2016년부터의 긴 시간봉은 `load_bars("data/intraday/SOXL_1h_alpaca.csv")` 로 읽습니다.
+- 2016년부터의 긴 시간봉은 `load_bars("data/intraday/SOXL_1h_alpaca.csv")`, 공식 일봉은 `load_bars("data/intraday/SOXX_1d_alpaca.csv")` 로 읽습니다.

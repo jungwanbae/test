@@ -230,7 +230,7 @@ autotrader intraday --interval 1m      # 1분봉 최근 30일(Yahoo) — 주기�
 autotrader intraday --source alpaca --interval 1h --start 2016-01-01         # 2016년경~ 시간봉(무료 키)
 autotrader intraday --source alphavantage --interval 1h --end 2015-12-31 --av-rpm 75   # 상장일~2015 시간봉(유료 플랜 키)
 ```
-SOXX·SOXL 1분봉(최근 1년~)·1시간봉(2016~)은 장이 열린 날마다 GitHub Actions(`intraday-update`)가 자동으로 이어 붙입니다.
+SOXX·SOXL·QQQ 1분봉(최근 1년~)·1시간봉·공식 일봉(2016~)은 장이 열린 날마다 GitHub Actions(`intraday-update`)가 자동으로 이어 붙입니다(U1 밤 알림이 읽음).
 전략에서는 `from autotrader.data.intraday import minute_bars; minute_bars("SOXL", interval="5m")` 로 불러 씁니다.
 소스 비교·파일 형식·자동 갱신 준비·TradingView 내보내기 변환: [`docs/intraday_data.md`](docs/intraday_data.md)
 
