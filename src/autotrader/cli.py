@@ -372,6 +372,11 @@ def cmd_intraday(args) -> int:
         for i, sym in enumerate(args.symbols):
             path = it.output_path(args.out, sym, interval, args.source, args.format)
             stopped = None
+            if args.update:          # 파일 마지막 날부터 이어 받기(없으면 --start 필요)
+                start = it.update_start(path) or it.parse_time(args.start)
+                if start is None:
+                    print(f"오류: {path} 가 없어 이어 받을 수 없습니다. 처음에는 --start 를 주세요")
+                    return 2
             if args.source == "yahoo":
                 df = it.fetch_yahoo(sym, interval, start, end, rth=args.rth)
             elif args.source == "alpaca":
@@ -496,6 +501,8 @@ def build_parser() -> argparse.ArgumentParser:
     it.add_argument("--format", choices=["csv", "parquet"], default="csv")
     it.add_argument("--close-only", action="store_true", help="종가 열만 저장")
     it.add_argument("--no-merge", action="store_true", help="기존 파일과 합치지 않고 덮어쓰기")
+    it.add_argument("--update", action="store_true",
+                    help="기존 파일의 마지막 날부터 이어 받기(매일 자동 갱신용, 파일이 없으면 --start 사용)")
     it.set_defaults(func=cmd_intraday)
 
     m = sub.add_parser("ml-validate", help="딥러닝 오버레이 워크포워드 검증")

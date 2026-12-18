@@ -24,8 +24,10 @@ autotrader intraday --source alphavantage --interval 1h --end 2015-12-31 --av-rp
 
 | 파일 | 기간 | 봉 개수 |
 |---|---|---:|
-| **`data/intraday/SOXX_1h_alpaca.csv`** | **2016-01-04 ~ 2026-12-10 (2,751거래일, 결측 0)** | 19,191 |
-| **`data/intraday/SOXL_1h_alpaca.csv`** | **2016-01-04 ~ 2026-12-10 (2,751거래일, 결측 0)** | 19,191 |
+| **`data/intraday/SOXX_1m_alpaca.csv`** | **2025-12-18 ~ 2026-12-17 (251거래일, 결측 0)** — 매일 자동 추가 | 97,530 |
+| **`data/intraday/SOXL_1m_alpaca.csv`** | **2025-12-18 ~ 2026-12-17 (251거래일, 결측 0)** — 매일 자동 추가 | 97,530 |
+| **`data/intraday/SOXX_1h_alpaca.csv`** | **2016-01-04 ~ 2026-12-17 (2,756거래일, 결측 0)** — 매일 자동 추가 | 19,226 |
+| **`data/intraday/SOXL_1h_alpaca.csv`** | **2016-01-04 ~ 2026-12-17 (2,756거래일, 결측 0)** — 매일 자동 추가 | 19,226 |
 | `data/intraday/SOXX_1h_yahoo.csv` | 2024-12-11 ~ 2026-12-10 (501거래일) | 3,478 |
 | `data/intraday/SOXL_1h_yahoo.csv` | 2024-12-11 ~ 2026-12-10 (501거래일) | 3,477 |
 | `data/intraday/SOXX_10m_yahoo.csv` | 2026-10-12 ~ 2026-12-10 (43거래일) | 1,659 |
@@ -145,11 +147,29 @@ datetime,datetime_kst,open,high,low,close,volume
    ```
    → `data/intraday/SOXX_1m_tradingview.csv` 등. 내보내기의 지표 열은 버리고 OHLCV만 씁니다.
 
-## 8. 1분봉 이력 쌓기(자동 실행)
+## 8. 매일 자동 추가 (GitHub Actions)
 
-Yahoo 1분봉은 30일만 남으므로 **2주에 한 번 이상** 실행하면 빈틈 없이 누적됩니다(기존 파일과 합쳐 저장).
+`.github/workflows/intraday_update.yml` 이 **평일 22:37 UTC**(뉴욕 장 마감 1시간 반쯤 뒤, 한국 다음 날 07:37)에 실행되어
+SOXX·SOXL 의 그날 정규장 **1분봉과 1시간봉**을 Alpaca 에서 받아 `data/intraday/*_alpaca.csv` 에 이어 붙이고 커밋합니다.
 
-```cron
-# 매주 토요일 08:00(한국시각) — 금요일 장 마감 후
-0 8 * * 6  cd /opt/autotrader && .venv/bin/autotrader intraday --interval 1m >> logs/intraday.log 2>&1
+- 휴장일에는 새 봉이 없어 커밋하지 않습니다. 며칠 실행이 빠져도 파일의 마지막 날부터 받으므로 빈틈이 생기지 않습니다(`--update`).
+- 준비(한 번만):
+  1. 저장소 **Settings → Secrets and variables → Actions → New repository secret** 에
+     `APCA_API_KEY_ID`(Key), `APCA_API_SECRET_KEY`(Secret) 두 개를 등록합니다. 저장소가 공개여도 Secrets 값은 공개되지 않습니다.
+  2. 이 워크플로 파일이 **기본 브랜치**에 있어야 스케줄이 돕니다(GitHub 규칙).
+  3. 바로 확인하려면 **Actions → intraday-update → Run workflow** 로 수동 실행합니다.
+- 실패하면(키 만료·재발급 등) GitHub 이 저장소 주인에게 실패 메일을 보냅니다. Alpaca 키를 재발급하면 Secrets 도 바꿔 주세요.
+- 직접 실행: `autotrader intraday --source alpaca --interval 1m --update` (장중에 실행해 반쪽 날이 들어가도, 다음 실행이 그날을 다시 받아 채웁니다)
+
+## 9. 전략 계산에서 쓰기
+
+```python
+from autotrader.data.intraday import minute_bars
+
+m1 = minute_bars("SOXL")                                       # 저장된 1분봉 전체(뉴욕 시각 인덱스, 정규장)
+m5 = minute_bars("SOXL", "2026-12-01", "2026-12-17", "5m")     # 기간 자르기 + 5분봉으로 묶기(09:30 기준)
+h1 = minute_bars("SOXX", interval="1h")                        # 1분봉 → 1시간봉
 ```
+- Alpaca 1분봉 파일을 우선 쓰고, 없으면 Yahoo 1분봉을 씁니다. 열: open, high, low, close, volume.
+- 마지막 봉이 5영업일보다 오래되면 경고 로그를 남깁니다(자동 갱신이 멈췄는지 확인용).
+- 2016년부터의 긴 시간봉은 `load_bars("data/intraday/SOXL_1h_alpaca.csv")` 로 읽습니다.

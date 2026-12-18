@@ -515,6 +515,51 @@ def save_bars(df: pd.DataFrame, path: str | Path, *, merge: bool = True, close_o
     return df
 
 
+def update_start(path: str | Path) -> pd.Timestamp | None:
+    """이어받기 시작점: 저장된 마지막 봉이 있는 날의 자정(그날을 다시 받아 장중에 받은 반쪽 날도 채운다)."""
+    p = Path(path)
+    if not p.exists():
+        return None
+    df = load_bars(p)
+    return None if df.empty else df.index[-1].normalize()
+
+
+def minute_bars(symbol: str, start: str | pd.Timestamp | None = None, end: str | pd.Timestamp | None = None,
+                interval: str = "1m", data_dir: str | Path = "data/intraday",
+                stale_days: int = 5, now: pd.Timestamp | None = None) -> pd.DataFrame:
+    """전략 계산용: 저장된 정규장 1분봉(Alpaca 우선, 없으면 Yahoo)을 불러 원하는 간격(09:30 기준 칸)으로 묶는다.
+
+    start/end 는 뉴욕 시각('2026-12-01', '2026-12-01 10:30' 또는 Timestamp), end 는 날짜만 주면 그날 포함.
+    마지막 봉이 stale_days 영업일보다 오래되면 경고를 남긴다(자동 갱신이 멈췄는지 확인용).
+    """
+    interval = normalize_interval(interval)
+    if interval == "1d":
+        raise ValueError("minute_bars 는 분·시간봉용입니다(1m~1h)")
+    for src in ("alpaca", "yahoo"):
+        p = output_path(data_dir, symbol, "1m", src)
+        if p.exists():
+            df = load_bars(p)
+            break
+    else:
+        raise FileNotFoundError(f"{symbol.upper()} 1분봉 파일이 없습니다: {data_dir}/{symbol.upper()}_1m_alpaca.csv "
+                                "(autotrader intraday --source alpaca --interval 1m --start YYYY-MM-DD)")
+    lo = parse_time(start) if isinstance(start, str) else start
+    hi = parse_time(end, end=True) if isinstance(end, str) else end
+    if lo is not None:
+        df = df[df.index >= lo]
+    if hi is not None:
+        df = df[df.index < hi]
+    if not df.empty:
+        now = now if now is not None else pd.Timestamp.now(tz=NY)
+        lag = len(pd.bdate_range(df.index[-1].normalize(), now.normalize())) - 1
+        if hi is None and lag > stale_days:
+            log.warning("%s 1분봉 마지막이 %s (영업일 %d일 전) — 자동 갱신이 멈췄는지 확인하세요",
+                        symbol.upper(), df.index[-1].date(), lag)
+    if interval != "1m":
+        df = resample_rth(df, MINUTES[interval])
+    return df
+
+
 def coverage(df: pd.DataFrame) -> str:
     if df.empty:
         return "데이터 없음"

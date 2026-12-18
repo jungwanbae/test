@@ -423,3 +423,46 @@ def test_fetch_alphavantage_premium_only_is_an_error_not_resume():
         it.fetch_alphavantage("SOXX", "1h", pd.Timestamp("2015-01-01", tz=NY), pd.Timestamp("2015-03-01", tz=NY),
                               apikey="k", session=FakeSession(handler), now=NOW)
     assert not isinstance(e.value, it.PartialData)
+
+
+# ---------------------------------------------------------------------- 매일 갱신 · 전략용 불러오기
+def _bars(idx, c=1.0):
+    return pd.DataFrame({"open": c, "high": c, "low": c, "close": c, "volume": 1}, index=idx)
+
+
+def test_cli_update_resumes_from_last_saved_day(tmp_path, monkeypatch):
+    from autotrader import cli
+    seen = []
+
+    def fake_alpaca(sym, interval, start, end, **kw):
+        seen.append((sym, start))
+        return _bars(pd.DatetimeIndex([pd.Timestamp("2026-12-18 09:30", tz=NY)]), 2.0)
+
+    monkeypatch.setattr(it, "fetch_alpaca", fake_alpaca)
+    it.save_bars(_bars(pd.date_range("2026-12-17 09:30", periods=3, freq="1min", tz=NY)),
+                 tmp_path / "SOXX_1m_alpaca.csv")
+    rc = cli.main(["--env-file", str(tmp_path / "none.env"), "intraday", "--source", "alpaca", "--interval", "1m",
+                   "--update", "--start", "2025-01-01", "--out", str(tmp_path)])
+    assert rc == 0
+    assert seen == [("SOXX", pd.Timestamp("2026-12-17", tz=NY)),          # 파일 마지막 날부터
+                    ("SOXL", pd.Timestamp("2025-01-01", tz=NY))]          # 파일이 없으면 --start
+    assert len(it.load_bars(tmp_path / "SOXX_1m_alpaca.csv")) == 4
+    rc = cli.main(["--env-file", str(tmp_path / "none.env"), "intraday", "--source", "alpaca", "--interval", "1m",
+                   "--update", "--symbols", "QQQ", "--out", str(tmp_path)])
+    assert rc == 2                                                        # 파일도 --start 도 없음
+
+
+def test_minute_bars_prefers_alpaca_slices_and_resamples(tmp_path, caplog):
+    idx = pd.date_range("2026-12-17 09:30", "2026-12-17 15:59", freq="1min", tz=NY)
+    it.save_bars(_bars(idx, 5.0), tmp_path / "SOXL_1m_alpaca.csv")
+    it.save_bars(_bars(idx[:3], 9.0), tmp_path / "SOXL_1m_yahoo.csv")
+    now = pd.Timestamp("2026-12-18 12:00", tz=NY)
+    m = it.minute_bars("soxl", "2026-12-17 10:00", "2026-12-17", data_dir=tmp_path, now=now)
+    assert m.index[0] == pd.Timestamp("2026-12-17 10:00", tz=NY) and len(m) == 360 and m["close"].iloc[0] == 5.0
+    h = it.minute_bars("SOXL", interval="1h", data_dir=tmp_path, now=now)
+    assert len(h) == 7 and h["volume"].iloc[0] == 60 and h["volume"].iloc[-1] == 30
+    with caplog.at_level("WARNING"):
+        it.minute_bars("SOXL", data_dir=tmp_path, now=pd.Timestamp("2027-01-15", tz=NY))
+    assert "자동 갱신이 멈췄는지" in caplog.text
+    with pytest.raises(FileNotFoundError):
+        it.minute_bars("QQQ", data_dir=tmp_path)
