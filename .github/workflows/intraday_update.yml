@@ -1,4 +1,5 @@
 # 장이 열린 날마다 SOXX·SOXL·QQQ 정규장 1분봉·1시간봉과 공식 일봉을 Alpaca 에서 받아 data/intraday/*_alpaca.csv 에 이어 붙이고 커밋한다.
+# data/intraday/adj_all/ 에는 배당까지 반영한 일봉(QQQ·SPY·GLD·TLT·DBC·SHY)을 둔다 — '공격형 전략 리밸런싱 신호'가 QQQ 수익률 계산에 쓴다.
 # U1 밤 알림 계산 스크립트(d_us.py v11)가 다음 날 아침 이 파일들(일봉: 전일 시가·고가·저가·종가, SOXL 1분봉: 어제 기준가 도달 시각)을 읽는다.
 # 준비: 저장소 Settings → Secrets and variables → Actions 에 APCA_API_KEY_ID, APCA_API_SECRET_KEY 등록.
 # 스케줄은 기본 브랜치에 있는 이 파일만 실행된다. 휴장일에는 새 봉이 없어 커밋하지 않는다.
@@ -37,11 +38,13 @@ jobs:
           autotrader intraday --source alpaca --symbols $S --interval 1m --update --start 2025-12-18
           autotrader intraday --source alpaca --symbols $S --interval 1h --update --start 2016-01-01
           autotrader intraday --source alpaca --symbols $S --interval 1d --update --start 2016-01-01
+          # 배당·분할 반영 일봉(수익률 계산용). 배당이 나오면 과거 값 전체가 바뀌므로 이어 붙이지 않고 매번 통째로 다시 받는다.
+          autotrader intraday --source alpaca --symbols QQQ SPY GLD TLT DBC SHY --interval 1d --adjustment all --no-merge --start 2016-01-01 --out data/intraday/adj_all
       - name: 커밋
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add data/intraday/*_alpaca.csv
+          git add data/intraday/*_alpaca.csv data/intraday/adj_all/*.csv
           if git diff --cached --quiet; then echo "새 데이터 없음(휴장일)"; exit 0; fi
           git commit -m "data: SOXX·SOXL·QQQ 분봉·시간봉·일봉 갱신 $(TZ=America/New_York date +%F)"
           git push
